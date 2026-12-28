@@ -4,17 +4,14 @@
 # through the host's normal uplink (auto-detected default route).
 #
 # Usage:
-#   sudo ./setup.sh start [iface]   # configure IP + NAT, start the DHCP container
+#   sudo ./setup.sh start <iface>   # configure IP + NAT, start the DHCP container
 #   sudo ./setup.sh stop            # undo everything, stop the DHCP container
 #   sudo ./setup.sh restart         # stop, then start again on the same iface
 #
-# [iface] defaults to DEFAULT_LINK_IFACE below if omitted. `stop`/`restart`
-# never take an iface -- they reuse whatever interface the last `start`
-# recorded in $STATE_FILE.
+# <iface> is required for `start`. `stop`/`restart` never take an iface --
+# they reuse whatever interface the last `start` recorded in $STATE_FILE.
 
 set -euo pipefail
-
-DEFAULT_LINK_IFACE="enp9s0u1u4u2u4"
 
 # Network config for the DHCP link -- edit these together to move or resize
 # the served range. Everything below (iptables rules, dnsmasq.conf) is
@@ -60,13 +57,27 @@ uplink_iface() {
   ip route show default | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1); exit}'
 }
 
+usage() {
+  echo "Usage: $0 start <iface> | stop | restart" >&2
+  exit 1
+}
+
+# Interface recorded by the last `start`; empty if there isn't one.
+recorded_iface() {
+  grep -oP '(?<=^link_iface=).*' "$STATE_FILE" 2>/dev/null || true
+}
+
 start() {
+  LINK_IFACE="${1:-}"
+  if [[ -z "$LINK_IFACE" ]]; then
+    echo "Missing interface name." >&2
+    usage
+  fi
+
   if [[ -f "$STATE_FILE" ]]; then
     echo "Already running (state file $STATE_FILE exists). Run '$0 stop' first, or use 'restart'." >&2
     exit 1
   fi
-
-  LINK_IFACE="${1:-$DEFAULT_LINK_IFACE}"
 
   if ! ip link show "$LINK_IFACE" >/dev/null 2>&1; then
     echo "Interface '$LINK_IFACE' not found." >&2
@@ -147,10 +158,14 @@ start() {
 }
 
 stop() {
-  if [[ -f "$STATE_FILE" ]]; then
-    LINK_IFACE="$(grep -oP '(?<=link_iface=).*' "$STATE_FILE" || echo "$DEFAULT_LINK_IFACE")"
-  else
-    LINK_IFACE="$DEFAULT_LINK_IFACE"
+  LINK_IFACE="$(recorded_iface)"
+  if [[ -z "$LINK_IFACE" ]]; then
+    # Nothing to undo on the host side, but the container may still be around
+    # (e.g. $STATE_FILE is lost on reboot).
+    echo "No interface recorded by a previous 'start'; only stopping the DHCP container..."
+    ( cd "$COMPOSE_DIR" && docker compose down ) || true
+    rm -f "$STATE_FILE"
+    return
   fi
 
   if [[ -f "$STATE_FILE" ]]; then
@@ -213,21 +228,21 @@ stop() {
 
 restart() {
   local iface
-  if [[ -f "$STATE_FILE" ]]; then
-    iface="$(grep -oP '(?<=link_iface=).*' "$STATE_FILE" || echo "$DEFAULT_LINK_IFACE")"
-  else
-    iface="$DEFAULT_LINK_IFACE"
+  iface="$(recorded_iface)"
+  if [[ -z "$iface" ]]; then
+    echo "Nothing to restart: no interface recorded. Run '$0 start <iface>' instead." >&2
+    exit 1
   fi
   stop
   start "$iface"
 }
 
-ACTION="${1:-start}"
+ACTION="${1:-}"
 IFACE_ARG="${2:-}"
 
 case "$ACTION" in
   start) start "$IFACE_ARG" ;;
   stop) stop ;;
   restart) restart ;;
-  *) echo "Usage: $0 start [iface] | stop | restart" >&2; exit 1 ;;
+  *) usage ;;
 esac

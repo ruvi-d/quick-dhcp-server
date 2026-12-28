@@ -32,12 +32,12 @@ and drives the container.
 ## Usage
 
 ```sh
-sudo ./setup.sh start [iface]   # configure IP + NAT, start the DHCP container
+sudo ./setup.sh start <iface>   # configure IP + NAT, start the DHCP container
 sudo ./setup.sh stop            # undo everything, stop the DHCP container
 sudo ./setup.sh restart         # stop, then start again on the same iface
 ```
 
-`iface` defaults to `DEFAULT_LINK_IFACE` in `setup.sh` if omitted.
+`iface` is required for `start`; run `ip link` to list interface names.
 `stop`/`restart` don't take an iface — they reuse whatever interface the last
 `start` recorded.
 
