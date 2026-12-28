@@ -7,9 +7,12 @@
 #   sudo ./setup.sh start <iface>   # configure IP + NAT, start the DHCP container
 #   sudo ./setup.sh stop            # undo everything, stop the DHCP container
 #   sudo ./setup.sh restart         # stop, then start again on the same iface
+#   ./setup.sh status               # show interface, uplink, watcher, container, leases
+#   ./setup.sh --help               # show this help
 #
-# <iface> is required for `start`. `stop`/`restart` never take an iface --
-# they reuse whatever interface the last `start` recorded in $STATE_FILE.
+# <iface> is required for `start`. The other commands never take an
+# iface -- they use whatever interface the last `start` recorded in
+# /run/dhcp-docker-server.state.
 
 set -euo pipefail
 
@@ -21,17 +24,24 @@ set -euo pipefail
 LINK_IP="10.0.0.1"         # host's IP on the link (DHCP "router" option)
 CLIENT_IP_START="10.0.0.2" # first IP dnsmasq will hand out
 CLIENT_IP_END="10.0.0.2"   # last IP dnsmasq will hand out
-LINK_PREFIX=24              # CIDR prefix shared by all of the above
-NETMASK="255.255.255.0"     # dotted-quad form of LINK_PREFIX, for dnsmasq
-LINK_NET="10.0.0.0/24"      # network in CIDR form, for iptables
+LINK_PREFIX=24             # CIDR prefix shared by all of the above; the
+                           # dnsmasq netmask is derived from it
 
-STATE_FILE="/run/dhcp-docker-p2p.state"
+STATE_FILE="/run/dhcp-docker-server.state"
+WATCH_LOG="/run/dhcp-link-watch.log"
 COMPOSE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ $EUID -ne 0 ]]; then
-  echo "Must run as root (needs to touch interfaces/iptables)." >&2
-  exit 1
-fi
+usage() {
+  # The comment block at the top of this file, up to the first code line.
+  awk 'NR == 1 { next } !/^#/ { exit } { print }' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+require_root() {
+  if [[ $EUID -ne 0 ]]; then
+    echo "Must run as root: sudo $0 $*" >&2
+    exit 1
+  fi
+}
 
 require_cmds() {
   local cmd missing=()
@@ -43,11 +53,16 @@ require_cmds() {
     exit 1
   fi
 }
-require_cmds ip iptables sed grep docker
-if ! docker compose version >/dev/null 2>&1; then
-  echo "'docker compose' (v2 plugin) not found. See README Requirements." >&2
-  exit 1
-fi
+
+require_deps() {
+  require_cmds ip iptables sed grep awk docker
+  if ! docker compose version >/dev/null 2>&1; then
+    echo "'docker compose' (v2 plugin) not found. See README Requirements." >&2
+    exit 1
+  fi
+}
+
+compose() { ( cd "$COMPOSE_DIR" && docker compose "$@" ); }
 
 firewalld_running() {
   command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1
@@ -57,22 +72,77 @@ uplink_iface() {
   ip route show default | awk '/^default/ {for (i=1;i<=NF;i++) if ($i=="dev") print $(i+1); exit}'
 }
 
-usage() {
-  echo "Usage: $0 start <iface> | stop | restart" >&2
-  exit 1
+# True if any default route goes through the interface, not just the
+# preferred one: a second uplink is still a real network.
+has_default_route() {
+  ip route show default | awk -v dev="$1" '
+    { for (i = 1; i < NF; i++) if ($i == "dev" && $(i+1) == dev) found = 1 }
+    END { exit !found }'
 }
 
-# Interface recorded by the last `start`; empty if there isn't one.
-recorded_iface() {
-  grep -oP '(?<=^link_iface=).*' "$STATE_FILE" 2>/dev/null || true
+# Value recorded by the last `start` for a key; empty if there isn't one.
+recorded() {
+  [[ -f "$STATE_FILE" ]] || return 0
+  sed -n "s/^$1=//p" "$STATE_FILE"
+}
+
+# Dotted netmask for dnsmasq from LINK_PREFIX, so the two can't disagree.
+prefix_to_netmask() {
+  local p=$1 m
+  if ! [[ $p =~ ^[0-9]+$ ]] || (( p < 1 || p > 30 )); then
+    echo "LINK_PREFIX must be 1..30, got '$p'" >&2
+    exit 1
+  fi
+  m=$(( (0xffffffff << (32 - p)) & 0xffffffff ))
+  echo "$(( m >> 24 & 255 )).$(( m >> 16 & 255 )).$(( m >> 8 & 255 )).$(( m & 255 ))"
+}
+
+# Add or delete the iptables rules: fw_rules add|del <iface> <uplink>.
+# Each entry is "<table> <chain> <rule...>". An empty uplink (unknown at
+# `stop`) leaves out the NAT/forward rules.
+fw_rules() {
+  local op=$1 iface=$2 uplink=$3
+  # Host firewalls (ufw etc.) commonly default INPUT to DROP, which silently
+  # swallows the device's DHCP broadcasts before dnsmasq's socket ever sees
+  # them.
+  local rules=("filter INPUT -i $iface -p udp --dport 67 -j ACCEPT")
+  if [[ -n "$uplink" ]]; then
+    # NAT the devices' traffic out through the uplink. iptables masks the
+    # host bits, so LINK_IP/LINK_PREFIX matches the whole link network.
+    rules+=(
+      "nat POSTROUTING -s ${LINK_IP}/${LINK_PREFIX} -o $uplink -j MASQUERADE"
+      "filter FORWARD -i $iface -o $uplink -j ACCEPT"
+      "filter FORWARD -i $uplink -o $iface -m state --state RELATED,ESTABLISHED -j ACCEPT"
+    )
+  fi
+  local table chain rule
+  for rule in "${rules[@]}"; do
+    read -r table chain rule <<< "$rule"
+    # $rule is split into arguments on purpose.
+    # shellcheck disable=SC2086
+    if [[ $op == del ]]; then
+      while iptables -t "$table" -D "$chain" $rule 2>/dev/null; do :; done
+    elif iptables -t "$table" -C "$chain" $rule 2>/dev/null; then
+      :
+    elif [[ $chain == INPUT ]]; then
+      # At the very top, so it wins over whatever else the firewall does.
+      iptables -t "$table" -I "$chain" 1 $rule
+    else
+      iptables -t "$table" -A "$chain" $rule
+    fi
+  done
 }
 
 start() {
   LINK_IFACE="${1:-}"
   if [[ -z "$LINK_IFACE" ]]; then
-    echo "Missing interface name." >&2
-    usage
+    echo "Missing interface: sudo $0 start <iface>   (see 'ip -br link')" >&2
+    exit 1
   fi
+  require_root start "$LINK_IFACE"
+  require_deps
+  local netmask
+  netmask="$(prefix_to_netmask "$LINK_PREFIX")"   # validate before touching the link
 
   if [[ -f "$STATE_FILE" ]]; then
     echo "Already running (state file $STATE_FILE exists). Run '$0 stop' first, or use 'restart'." >&2
@@ -84,13 +154,25 @@ start() {
     exit 1
   fi
 
+  # Refuse any uplink: DHCP on a real network would hijack its clients.
+  if has_default_route "$LINK_IFACE"; then
+    echo "Interface '$LINK_IFACE' carries a default route; refusing to serve DHCP on it." >&2
+    exit 1
+  fi
   local uplink
   uplink="$(uplink_iface)"
-  if [[ -z "$uplink" || "$uplink" == "$LINK_IFACE" ]]; then
-    echo "Could not determine a distinct internet-facing uplink interface (got: '${uplink:-none}')." >&2
+  if [[ -z "$uplink" ]]; then
+    echo "Could not determine an internet-facing uplink interface (no default route)." >&2
     exit 1
   fi
   echo "Using '$LINK_IFACE' as the device link and '$uplink' as the internet uplink."
+
+  # Recorded before anything is changed, so `stop` can undo a `start` that
+  # fails partway.
+  local prev_forward
+  prev_forward="$(cat /proc/sys/net/ipv4/ip_forward)"
+  printf 'link_iface=%s\nuplink=%s\nprev_ip_forward=%s\n' \
+    "$LINK_IFACE" "$uplink" "$prev_forward" > "$STATE_FILE"
 
   # Stop NetworkManager from touching this link (auto-connect/DHCP-client
   # races can silently rewrite or drop the static IP we're about to set).
@@ -102,29 +184,8 @@ start() {
   ip addr replace "${LINK_IP}/${LINK_PREFIX}" dev "$LINK_IFACE"
   ip link set "$LINK_IFACE" up
 
-  local prev_forward
-  prev_forward="$(cat /proc/sys/net/ipv4/ip_forward)"
-  echo "ip_forward=1 uplink=${uplink}" > "$STATE_FILE"
-  echo "prev_ip_forward=${prev_forward}" >> "$STATE_FILE"
-  echo "link_iface=${LINK_IFACE}" >> "$STATE_FILE"
   sysctl -w net.ipv4.ip_forward=1 >/dev/null
-
-  # NAT the embedded device's traffic out through the uplink.
-  iptables -t nat -C POSTROUTING -s "$LINK_NET" -o "$uplink" -j MASQUERADE 2>/dev/null || \
-    iptables -t nat -A POSTROUTING -s "$LINK_NET" -o "$uplink" -j MASQUERADE
-
-  iptables -C FORWARD -i "$LINK_IFACE" -o "$uplink" -j ACCEPT 2>/dev/null || \
-    iptables -A FORWARD -i "$LINK_IFACE" -o "$uplink" -j ACCEPT
-
-  iptables -C FORWARD -i "$uplink" -o "$LINK_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || \
-    iptables -A FORWARD -i "$uplink" -o "$LINK_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT
-
-  # Host firewalls (ufw etc.) commonly default INPUT to DROP, which silently
-  # swallows the device's DHCP broadcasts before dnsmasq's socket ever sees
-  # them. Insert at the very top of INPUT so it wins regardless of whatever
-  # else the firewall does with this traffic.
-  iptables -C INPUT -i "$LINK_IFACE" -p udp --dport 67 -j ACCEPT 2>/dev/null || \
-    iptables -I INPUT 1 -i "$LINK_IFACE" -p udp --dport 67 -j ACCEPT
+  fw_rules add "$LINK_IFACE" "$uplink"
 
   # firewalld (Fedora etc.) keeps its own nftables table, and with nftables a
   # packet must be accepted by every table hooked on input -- so the iptables
@@ -143,63 +204,54 @@ start() {
       -e "s/@ROUTER_IP@/${LINK_IP}/g" \
       -e "s/@CLIENT_IP_START@/${CLIENT_IP_START}/g" \
       -e "s/@CLIENT_IP_END@/${CLIENT_IP_END}/g" \
-      -e "s/@NETMASK@/${NETMASK}/g" \
+      -e "s/@NETMASK@/${netmask}/g" \
       "$COMPOSE_DIR/dnsmasq.conf.template" > "$COMPOSE_DIR/dnsmasq.conf"
 
   echo "Starting DHCP server container..."
-  ( cd "$COMPOSE_DIR" && docker compose up -d --build )
+  compose up -d --build
 
   echo "Starting link-state watcher for '${LINK_IFACE}'..."
   setsid "$COMPOSE_DIR/link-watch.sh" "$LINK_IFACE" "$COMPOSE_DIR" \
-    >>/run/dhcp-link-watch.log 2>&1 &
+    >>"$WATCH_LOG" 2>&1 &
   echo "watcher_pid=$!" >> "$STATE_FILE"
 
   echo "Done. Clients should get an IP in ${CLIENT_IP_START}-${CLIENT_IP_END} via DHCP and reach the internet through ${uplink}."
 }
 
 stop() {
-  LINK_IFACE="$(recorded_iface)"
+  require_root stop
+  require_deps
+  LINK_IFACE="$(recorded link_iface)"
   if [[ -z "$LINK_IFACE" ]]; then
     # Nothing to undo on the host side, but the container may still be around
     # (e.g. $STATE_FILE is lost on reboot).
     echo "No interface recorded by a previous 'start'; only stopping the DHCP container..."
-    ( cd "$COMPOSE_DIR" && docker compose down ) || true
+    compose down || true
     rm -f "$STATE_FILE"
     return
   fi
 
-  if [[ -f "$STATE_FILE" ]]; then
-    local watcher_pid
-    watcher_pid="$(grep -oP '(?<=watcher_pid=).*' "$STATE_FILE" || true)"
-    if [[ -n "$watcher_pid" ]]; then
-      echo "Stopping link-state watcher (pid ${watcher_pid})..."
-      kill -TERM -"$watcher_pid" 2>/dev/null || true
-    fi
+  local watcher_pid
+  watcher_pid="$(recorded watcher_pid)"
+  if [[ -n "$watcher_pid" ]]; then
+    echo "Stopping link-state watcher (pid ${watcher_pid})..."
+    kill -TERM -"$watcher_pid" 2>/dev/null || true
   fi
 
   echo "Stopping DHCP server container..."
-  ( cd "$COMPOSE_DIR" && docker compose down ) || true
+  compose down || true
 
-  local uplink=""
-  if [[ -f "$STATE_FILE" ]]; then
-    uplink="$(grep -oP '(?<=uplink=).*' "$STATE_FILE" || true)"
-  fi
+  local uplink
+  uplink="$(recorded uplink)"
   if [[ -z "$uplink" ]]; then
     uplink="$(uplink_iface)"
   fi
-
-  if [[ -n "$uplink" ]]; then
-    echo "Removing NAT/forward rules for uplink '${uplink}'..."
-    iptables -t nat -D POSTROUTING -s "$LINK_NET" -o "$uplink" -j MASQUERADE 2>/dev/null || true
-    iptables -D FORWARD -i "$LINK_IFACE" -o "$uplink" -j ACCEPT 2>/dev/null || true
-    iptables -D FORWARD -i "$uplink" -o "$LINK_IFACE" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null || true
-  fi
-
-  iptables -D INPUT -i "$LINK_IFACE" -p udp --dport 67 -j ACCEPT 2>/dev/null || true
+  echo "Removing firewall/NAT rules for '${LINK_IFACE}' (uplink: '${uplink:-unknown}')..."
+  fw_rules del "$LINK_IFACE" "$uplink"
 
   if firewalld_running && [[ -f "$STATE_FILE" ]] && grep -q '^prev_fw_zone=' "$STATE_FILE"; then
     local prev_zone
-    prev_zone="$(grep -oP '(?<=^prev_fw_zone=).*' "$STATE_FILE" || true)"
+    prev_zone="$(recorded prev_fw_zone)"
     if [[ -n "$prev_zone" ]]; then
       echo "Restoring ${LINK_IFACE} to firewalld zone '${prev_zone}'..."
       firewall-cmd --zone="$prev_zone" --change-interface="$LINK_IFACE" >/dev/null 2>&1 || true
@@ -209,12 +261,9 @@ stop() {
     fi
   fi
 
-  if [[ -f "$STATE_FILE" ]]; then
-    local prev_forward
-    prev_forward="$(grep -oP '(?<=prev_ip_forward=).*' "$STATE_FILE" || echo 0)"
-    sysctl -w net.ipv4.ip_forward="$prev_forward" >/dev/null
-    rm -f "$STATE_FILE"
-  fi
+  local prev_forward
+  prev_forward="$(recorded prev_ip_forward)"
+  sysctl -w net.ipv4.ip_forward="${prev_forward:-0}" >/dev/null
 
   echo "Removing ${LINK_IP}/${LINK_PREFIX} from ${LINK_IFACE}..."
   ip addr del "${LINK_IP}/${LINK_PREFIX}" dev "$LINK_IFACE" 2>/dev/null || true
@@ -223,12 +272,39 @@ stop() {
     nmcli device set "$LINK_IFACE" managed yes 2>/dev/null || true
   fi
 
+  rm -f "$STATE_FILE"
   echo "Done."
 }
 
+status() {
+  local iface uplink watcher_pid
+  iface="$(recorded link_iface)"
+  uplink="$(recorded uplink)"
+  watcher_pid="$(recorded watcher_pid)"
+  echo "== interface"
+  if [[ -n "$iface" ]]; then
+    ip -br addr show "$iface" 2>/dev/null || echo "$iface: not present"
+    echo "uplink: ${uplink:-unknown}"
+  else
+    echo "(not started: no $STATE_FILE)"
+  fi
+  echo "== link watcher (log: $WATCH_LOG)"
+  if [[ -n "$watcher_pid" && -d "/proc/$watcher_pid" ]]; then
+    echo "running (pid $watcher_pid)"
+  else
+    echo "not running"
+  fi
+  echo "== container"
+  compose ps -a || true
+  echo "== DHCP leases (expiry mac ip host)"
+  compose exec -T dhcp-server cat /var/lib/misc/dnsmasq.leases 2>/dev/null \
+    | awk '{print $1, $2, $3, $4}' || echo "(none: container not running)"
+}
+
 restart() {
+  require_root restart
   local iface
-  iface="$(recorded_iface)"
+  iface="$(recorded link_iface)"
   if [[ -z "$iface" ]]; then
     echo "Nothing to restart: no interface recorded. Run '$0 start <iface>' instead." >&2
     exit 1
@@ -237,12 +313,11 @@ restart() {
   start "$iface"
 }
 
-ACTION="${1:-}"
-IFACE_ARG="${2:-}"
-
-case "$ACTION" in
-  start) start "$IFACE_ARG" ;;
+case "${1:-}" in
+  -h|--help) usage ;;
+  start) start "${2:-}" ;;
   stop) stop ;;
   restart) restart ;;
-  *) usage ;;
+  status) status ;;
+  *) usage >&2; exit 1 ;;
 esac

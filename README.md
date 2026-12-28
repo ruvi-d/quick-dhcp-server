@@ -35,18 +35,22 @@ and drives the container.
 sudo ./setup.sh start <iface>   # configure IP + NAT, start the DHCP container
 sudo ./setup.sh stop            # undo everything, stop the DHCP container
 sudo ./setup.sh restart         # stop, then start again on the same iface
+./setup.sh status               # show interface, uplink, watcher, container, leases
+./setup.sh --help               # show usage
 ```
 
 `iface` is required for `start`; run `ip link` to list interface names.
-`stop`/`restart` don't take an iface — they reuse whatever interface the last
-`start` recorded.
+The other commands don't take an iface — they use whatever interface the last
+`start` recorded. `start` refuses an interface that carries a default route, so
+it can't serve DHCP on your real network by mistake. `status` needs no root,
+but your user must be able to run `docker`.
 
 ## Configuration
 
 Edit the network config block at the top of `setup.sh`
-(`LINK_IP`, `CLIENT_IP_START`, `CLIENT_IP_END`, `LINK_PREFIX`, `NETMASK`,
-`LINK_NET`) to move or resize the served range. Everything else (iptables
-rules, `dnsmasq.conf`) is generated from these values. `CLIENT_IP_START` and
+(`LINK_IP`, `CLIENT_IP_START`, `CLIENT_IP_END`, `LINK_PREFIX`) to move or
+resize the served range. Everything else (netmask, iptables rules,
+`dnsmasq.conf`) is generated from these values. `CLIENT_IP_START` and
 `CLIENT_IP_END` bound the pool dnsmasq hands out, so widen them to serve more
 than one device at a time; if they're set to the same address, only a single
 device can be served at once.
