@@ -45,6 +45,10 @@ The other commands don't take an iface — they use whatever interface the last
 it can't serve DHCP on your real network by mistake. `status` needs no root,
 but your user must be able to run `docker`.
 
+Nothing survives a host reboot: the IP, NAT and firewall rules are
+runtime-only, and the container has no restart policy, so it doesn't come back
+on its own either. After a reboot, run `sudo ./setup.sh start <iface>` again.
+
 ## Configuration
 
 Edit the network config block at the top of `setup.sh`
