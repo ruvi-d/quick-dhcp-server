@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Watches one interface for carrier down->up transitions and restarts the
 # DHCP container when the link comes back. Launched (and killed) by
-# setup-routing.sh; not meant to be run standalone long-term.
+# setup.sh; not meant to be run standalone long-term.
 set -euo pipefail
 
 IFACE="$1"

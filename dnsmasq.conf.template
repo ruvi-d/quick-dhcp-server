@@ -4,7 +4,7 @@
 # own resolver/port 53.
 #
 # @LINK_IFACE@, @ROUTER_IP@, @CLIENT_IP_START@, @CLIENT_IP_END@, and
-# @NETMASK@ are substituted by setup-routing.sh at `start` time (from its
+# @NETMASK@ are substituted by setup.sh at `start` time (from its
 # top-of-file network config) into the generated dnsmasq.conf (gitignored)
 # that actually gets baked into the container image; don't edit
 # dnsmasq.conf directly, edit this file instead.

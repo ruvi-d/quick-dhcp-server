@@ -6,12 +6,12 @@ need to plug one or more devices straight into a laptop/PC port and get them
 online without touching your real network/router.
 
 `dnsmasq` runs in a container and serves DHCP only on the link interface;
-`setup-routing.sh` configures the host side (static IP, NAT, firewall rules)
+`setup.sh` configures the host side (static IP, NAT, firewall rules)
 and drives the container.
 
 ## How it works
 
-- `setup-routing.sh` assigns a static IP to the link interface, enables IP
+- `setup.sh` assigns a static IP to the link interface, enables IP
   forwarding, and adds iptables NAT/FORWARD rules so devices' traffic goes
   out through the host's auto-detected default route (uplink). If firewalld
   is running (e.g. Fedora), the link interface is moved into the `trusted`
@@ -32,18 +32,18 @@ and drives the container.
 ## Usage
 
 ```sh
-sudo ./setup-routing.sh [iface] start   # configure IP + NAT, start the DHCP container
-sudo ./setup-routing.sh stop            # undo everything, stop the DHCP container
-sudo ./setup-routing.sh restart         # stop, then start again on the same iface
+sudo ./setup.sh start [iface]   # configure IP + NAT, start the DHCP container
+sudo ./setup.sh stop            # undo everything, stop the DHCP container
+sudo ./setup.sh restart         # stop, then start again on the same iface
 ```
 
-`iface` defaults to `DEFAULT_LINK_IFACE` in `setup-routing.sh` if omitted.
+`iface` defaults to `DEFAULT_LINK_IFACE` in `setup.sh` if omitted.
 `stop`/`restart` don't take an iface — they reuse whatever interface the last
 `start` recorded.
 
 ## Configuration
 
-Edit the network config block at the top of `setup-routing.sh`
+Edit the network config block at the top of `setup.sh`
 (`LINK_IP`, `CLIENT_IP_START`, `CLIENT_IP_END`, `LINK_PREFIX`, `NETMASK`,
 `LINK_NET`) to move or resize the served range. Everything else (iptables
 rules, `dnsmasq.conf`) is generated from these values. `CLIENT_IP_START` and

@@ -4,9 +4,9 @@
 # through the host's normal uplink (auto-detected default route).
 #
 # Usage:
-#   sudo ./setup-routing.sh [iface] start   # configure IP + NAT, start the DHCP container
-#   sudo ./setup-routing.sh stop            # undo everything, stop the DHCP container
-#   sudo ./setup-routing.sh restart         # stop, then start again on the same iface
+#   sudo ./setup.sh start [iface]   # configure IP + NAT, start the DHCP container
+#   sudo ./setup.sh stop            # undo everything, stop the DHCP container
+#   sudo ./setup.sh restart         # stop, then start again on the same iface
 #
 # [iface] defaults to DEFAULT_LINK_IFACE below if omitted. `stop`/`restart`
 # never take an iface -- they reuse whatever interface the last `start`
@@ -222,22 +222,12 @@ restart() {
   start "$iface"
 }
 
-IFACE_ARG=""
-ACTION="start"
-
-case "${1:-}" in
-  start|stop|restart|"")
-    ACTION="${1:-start}"
-    ;;
-  *)
-    IFACE_ARG="$1"
-    ACTION="${2:-start}"
-    ;;
-esac
+ACTION="${1:-start}"
+IFACE_ARG="${2:-}"
 
 case "$ACTION" in
   start) start "$IFACE_ARG" ;;
   stop) stop ;;
   restart) restart ;;
-  *) echo "Usage: $0 [iface] start | stop | restart" >&2; exit 1 ;;
+  *) echo "Usage: $0 start [iface] | stop | restart" >&2; exit 1 ;;
 esac
